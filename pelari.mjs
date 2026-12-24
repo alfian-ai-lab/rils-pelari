@@ -85,6 +85,50 @@ async function ambilBundel() {
   }
 }
 
+// --- Hitungan panggilan ----------------------------------------------------------------
+// Jumlah panggilan dan yang gagal (status 500 ke atas) per fungsi dikirim ke panel tiap menit,
+// saat berhenti, dan sesudah satu panggilan jadwal, dengan kunci yang sama dengan bundel.
+// Laporan pertama dikirim walau kosong, supaya panel tahu hitungannya sudah mulai.
+const ambil = globalThis.fetch; // disimpan sebelum kode fungsi dimuat
+const JEDA_HITUNG_MD = angka("RILS_FUNGSI_HITUNG_DETIK", 60) * 1000;
+const hitungan = new Map();
+let sudahLapor = false;
+let sedangLapor = null;
+function hitung(nama, n, gagal) {
+  const h = hitungan.get(nama) ?? { panggilan: 0, gagal: 0 };
+  hitungan.set(nama, { panggilan: h.panggilan + n, gagal: h.gagal + gagal });
+}
+async function kirimHitungan(batasMd) {
+  const alamat = process.env.RILS_FUNGSI_BUNDEL ?? "";
+  const kunci = process.env.RILS_FUNGSI_KUNCI;
+  if (!/^(https:\/\/|http:\/\/127\.0\.0\.1:).*\/bundel$/.test(alamat) || !kunci) return;
+  if (sudahLapor && hitungan.size === 0) return;
+  const isi = [...hitungan].map(([fungsi, h]) => ({ fungsi, ...h }));
+  hitungan.clear();
+  try {
+    const j = await ambil(alamat.replace(/bundel$/, "hitungan"), {
+      method: "POST",
+      headers: { authorization: `Bearer ${kunci}`, "content-type": "application/json" },
+      body: JSON.stringify({ hitungan: isi }),
+      signal: AbortSignal.timeout(batasMd),
+      redirect: "error",
+    });
+    await j.arrayBuffer().catch(() => {});
+    if (!j.ok) throw new Error(`jawaban ${j.status}`);
+    sudahLapor = true;
+  } catch (g) {
+    // Panel sedang dimulai ulang: dicoba lagi menit berikutnya. Yang kehabisan waktu tidak
+    // diulang, karena mungkin sudah tercatat; lebih baik kurang daripada terhitung dua kali.
+    if (g?.name !== "TimeoutError") for (const h of isi) hitung(h.fungsi, h.panggilan, h.gagal);
+  }
+}
+/** Satu kiriman pada satu waktu; yang datang belakangan menunggu, lalu mengirim sisanya. */
+async function laporHitungan(batasMd = 10_000) {
+  while (sedangLapor) await sedangLapor;
+  sedangLapor = kirimHitungan(batasMd).finally(() => (sedangLapor = null));
+  await sedangLapor;
+}
+
 // --- Memuat fungsi ------------------------------------------------------------------
 /** nama -> { panggil } atau { galat }. Fungsi yang gagal dimuat tidak menjatuhkan yang lain. */
 async function muatSemua() {
@@ -118,7 +162,10 @@ const jawabTeks = (status, teks) => new Response(teks + "\n", { status, headers:
 async function jalankan(fungsi, nama, permintaan) {
   const f = fungsi.get(nama);
   if (!f) return jawabTeks(404, "Fungsi ini tidak ada.");
-  if (f.galat) return jawabTeks(500, "Fungsi ini gagal dimuat. Lihat catatannya.");
+  if (f.galat) {
+    hitung(nama, 1, 1);
+    return jawabTeks(500, "Fungsi ini gagal dimuat. Lihat catatannya.");
+  }
   const mulai = performance.now();
   return sedang.run({ nama }, async () => {
     let jam;
@@ -141,6 +188,7 @@ async function jalankan(fungsi, nama, permintaan) {
       return jawabTeks(500, "Fungsi ini mengalami galat.");
     } finally {
       clearTimeout(jam);
+      hitung(nama, 1, status >= 500 ? 1 : 0);
       catat("panggilan", { status, md: Math.round(performance.now() - mulai), cara: permintaan.method });
     }
   });
@@ -205,6 +253,8 @@ export async function mulai({ port = angka("PORT", 8080), host = "0.0.0.0" } = {
   server.requestTimeout = BATAS_WAKTU_MD + 5000;
   await new Promise((ok) => server.listen(port, host, ok));
   catat("pelari", { teks: `Siap di port ${server.address().port}.`, fungsi_dimuat: [...fungsi].filter(([, f]) => !f.galat).map(([n]) => n) });
+  void laporHitungan();
+  setInterval(() => void laporHitungan(), JEDA_HITUNG_MD).unref();
   return server;
 }
 
@@ -215,9 +265,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     const fungsi = await muatSemua();
     const jawab = await jalankan(fungsi, POLA_NAMA.test(nama) ? nama : "", new Request(`https://jadwal.invalid/fungsi/${nama}`, { method: "POST", headers: { "x-rils-jadwal": "ya" } }));
     await jawab.arrayBuffer().catch(() => {});
+    await laporHitungan(5000);
     process.exit(jawab.status < 400 ? 0 : 1);
   } else {
     await mulai();
-    for (const s of ["SIGTERM", "SIGINT"]) process.on(s, () => process.exit(0));
+    for (const s of ["SIGTERM", "SIGINT"]) process.on(s, () => void Promise.race([laporHitungan(3000), new Promise((ok) => setTimeout(ok, 4000))]).finally(() => process.exit(0)));
   }
 }
